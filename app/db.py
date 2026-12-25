@@ -3554,7 +3554,11 @@ async def set_push_relay(url: str | None, token: str | None) -> None:
 # interpolates the name into SQL, so it MUST come from this fixed set —
 # never caller input. A plain `if` (not assert: those vanish under
 # `python -O`), same rule as every other interpolated column here.
-_GLITCH_GUARD_COLUMNS = frozenset({"yearlyrainin", "dailyrainin", "tempf"})
+_GLITCH_GUARD_COLUMNS = frozenset(
+    {"yearlyrainin", "dailyrainin", "tempf", "tempinf"}
+    | {f"temp{i}f" for i in range(1, 5)}
+    | {f"soiltemp{i}f" for i in range(1, 9)}
+)
 
 
 async def last_metric_value(mac: str, column: str) -> tuple[float, int] | None:
