@@ -299,6 +299,12 @@ async def lifespan(app: FastAPI):
     except Exception:
         log.exception("restore recovery at boot failed; continuing with the file on disk")
     await db.init_db()
+    # Pressure-only WU enrichment: fills missing barometer values on
+    # existing outdoor rows; never inserts observations or alters other
+    # weather fields.
+    from . import wu_pressure_sync
+    await wu_pressure_sync.start()
+    app.state.wu_pressure_sync = wu_pressure_sync
     if _private is not None:
         await _private.init_db()
     app.state.started_at = time.time()
@@ -647,6 +653,8 @@ async def lifespan(app: FastAPI):
         await alert_monitor.stop()
         from . import wu_import
         await wu_import.stop()
+        from . import wu_pressure_sync
+        await wu_pressure_sync.stop()
         await update_checker.stop()
         await self_updater.stop()
         if mqtt_pub is not None: await mqtt_pub.stop()
