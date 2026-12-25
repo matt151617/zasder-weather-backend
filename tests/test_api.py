@@ -4486,3 +4486,102 @@ def test_warning_kind_fallback_is_time_sensitive(client, monkeypatch):
     asyncio.run(al._deliver(cfg, "s", "b", "t", "pb",
                             email_ok=False, kind="brand_new_kind"))
     assert calls == [None]     # unknown kinds default to watch — normal push
+
+
+
+# ───────────── all-channel temperature glitch guard ─────────────
+
+def test_temperature_jump_guard_covers_all_temperature_channels(
+        client, temp_env, monkeypatch):
+    """A 114.8°F decode spike is rejected across air/soil channels.
+    Two near-identical packets seconds apart must not confirm each other."""
+    from datetime import datetime, timedelta, timezone
+    import sqlite3
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "ingest_min_interval_seconds", 0)
+    headers = {"Authorization": "Bearer test-ingest-token"}
+    mac = "AA:BB:CC:DD:EE:01"
+    base = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=10)
+
+    def post(minutes, seconds=0, outdoor=68.0, indoor=68.0,
+             probe=68.0, soil=68.0):
+        ts = base + timedelta(minutes=minutes, seconds=seconds)
+        payload = {
+            "device": {"id": mac},
+            "timestamp_utc": ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "outdoor": {"tempf": outdoor, "humidity": 50},
+            "indoor": {"tempf": indoor, "humidity": 61},
+            "extra": {"temp1f": probe, "soiltemp1f": soil},
+            "source": "test",
+        }
+        response = client.post("/ingest/custom", headers=headers, json=payload)
+        assert response.status_code == 200, response.text
+        return int(ts.timestamp() * 1000)
+
+    post(0)
+    bad1 = post(2, outdoor=114.8, indoor=114.8,
+                probe=114.8, soil=114.8)
+    bad2 = post(2, seconds=1, outdoor=114.8, indoor=114.8,
+                probe=114.8, soil=114.8)
+    recovery = post(4, outdoor=68.5, indoor=68.5, probe=68.5, soil=68.5)
+
+    conn = sqlite3.connect(temp_env)
+    rows = conn.execute(
+        "SELECT dateutc_ms, tempf, tempinf, humidityin, temp1f, soiltemp1f, "
+        "data_json FROM observations WHERE mac=? ORDER BY dateutc_ms",
+        (mac,)).fetchall()
+    conn.close()
+
+    bad_rows = [r for r in rows if r[0] in (bad1, bad2)]
+    assert len(bad_rows) == 2
+    for row in bad_rows:
+        assert row[1] is None                # outdoor spike rejected
+        assert row[2] is None                # indoor spike rejected
+        assert row[3] == 61.0                # indoor humidity preserved
+        assert row[4] is None                # auxiliary air probe rejected
+        assert row[5] is None                # soil probe rejected
+        stored = json.loads(row[6])
+        assert stored["tempf"] is None
+        assert stored["tempinf"] is None
+        assert stored["temp1f"] is None
+        assert stored["soiltemp1f"] is None
+        assert stored["dewPointin"] is None
+    assert rows[-1][0] == recovery
+    assert rows[-1][1] == 68.5
+    assert rows[-1][2] == 68.5
+
+
+def test_temperature_jump_guard_allows_confirmed_level_shift(
+        client, temp_env):
+    """A real persistent temperature change is not suppressed forever."""
+    from datetime import datetime, timedelta, timezone
+    import sqlite3
+
+    headers = {"Authorization": "Bearer test-ingest-token"}
+    mac = "AA:BB:CC:DD:EE:02"
+    base = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=10)
+
+    def post(minutes, temp):
+        ts = base + timedelta(minutes=minutes)
+        response = client.post("/ingest/custom", headers=headers, json={
+            "device": {"id": mac},
+            "timestamp_utc": ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "outdoor": {"tempf": 68.0},
+            "indoor": {"tempf": temp, "humidity": 50},
+            "source": "test",
+        })
+        assert response.status_code == 200, response.text
+        return int(ts.timestamp() * 1000)
+
+    post(0, 68.0)
+    rejected = post(2, 114.8)
+    accepted = post(4, 114.8)
+
+    conn = sqlite3.connect(temp_env)
+    vals = conn.execute(
+        "SELECT dateutc_ms, tempinf FROM observations WHERE mac=? ORDER BY dateutc_ms",
+        (mac,)).fetchall()
+    conn.close()
+    assert (rejected, None) in vals
+    assert (accepted, 114.8) in vals
