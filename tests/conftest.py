@@ -28,7 +28,7 @@ RELOAD_MODULES = ["app.config", "app.maintenance",
                   "app.db", "app.insights", "app.wu_upload",
                   "app.capture", "app.ingest", "app.discovery",
                   "app.alerts", "app.apns", "app.integrations",
-                  "app.main"]
+                  "app.wu_pressure_sync", "app.main"]
 
 
 @pytest.fixture
