@@ -461,31 +461,27 @@ def test_indoor_dew_point_is_banded_sent_and_derived():
     assert (lo, hi) == (-90.0, 100.0)
 
 
-def test_a_derived_indoor_dew_point_outside_the_band_is_not_stored(client):
-    """The guard itself, through ingest: tempinf 150 / humidityin 100 are
-    both in band, their Magnus dew point is not, and nothing is stored —
-    where a plain 72 / 56 derives and stores (CodeRabbit, PR #35: the
-    unit test above read the constant, so removing the guard passed it)."""
+def test_a_derived_indoor_dew_point_outside_the_band_is_not_stored(client, monkeypatch):
+    """The derived dew-point band rejects an impossible result even when
+    the source temperature itself is within its configured input band.
+    Disable the independent jump guard so this test isolates derivation QC."""
+    from app.config import settings
+    monkeypatch.setattr(settings, "ingest_max_temp_jump_f", 0)
+
     def current():
         return client.get(f"/api/devices/{MAC}/current", headers=H).json()
 
-    # Establish a valid stored baseline first. Without one, a first-ever
-    # 150°F sample has no historical jump to compare against; the separate
-    # dew-point band still prevents its derived value from being stored.
-    body = {"device": {"id": "AABBCCDD0B20"}, "timestamp_utc": _ts(3),
-            "source": "t", "outdoor": {"tempf": 90.0},
-            "indoor": {"tempf": 72.0, "humidity": 56}}
-    assert client.post("/ingest/custom", headers=IH,
-                       json=body).status_code == 200
     body = {"device": {"id": "AABBCCDD0B20"}, "timestamp_utc": _ts(2),
             "source": "t", "outdoor": {"tempf": 90.0},
             "indoor": {"tempf": 150.0, "humidity": 100}}
     assert client.post("/ingest/custom", headers=IH,
                        json=body).status_code == 200
     assert current().get("dewPointin") is None, "out-of-band derivation stored"
+
     body = {"device": {"id": "AABBCCDD0B20"}, "timestamp_utc": _ts(1),
             "source": "t", "outdoor": {"tempf": 90.0},
             "indoor": {"tempf": 72.0, "humidity": 56}}
     assert client.post("/ingest/custom", headers=IH,
                        json=body).status_code == 200
     assert abs(current()["dewPointin"] - 55.4) < 0.2
+
