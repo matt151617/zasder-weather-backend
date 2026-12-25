@@ -4516,7 +4516,7 @@ def test_temperature_jump_guard_covers_indoor_and_auxiliary_channels(
 
 
 def test_temperature_jump_guard_allows_confirmed_level_shift(
-        client, monkeypatch):
+        client, temp_env, monkeypatch):
     """A real persistent temperature change is not suppressed forever."""
     from datetime import datetime, timedelta, timezone
 
@@ -4541,7 +4541,7 @@ def test_temperature_jump_guard_allows_confirmed_level_shift(
     accepted = post(4, 114.8)
 
     import sqlite3
-    conn = sqlite3.connect(__import__("app.config", fromlist=["settings"]).settings.db_path)
+    conn = sqlite3.connect(temp_env)
     vals = conn.execute(
         "SELECT dateutc_ms, tempinf FROM observations WHERE mac=? ORDER BY dateutc_ms",
         (mac,)).fetchall()
