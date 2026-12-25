@@ -38,7 +38,9 @@ import secrets as _secrets
 import time
 import weakref
 from collections import deque
+from datetime import datetime
 from typing import Annotated, Any
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Header, HTTPException, Request
 
@@ -59,6 +61,51 @@ router = APIRouter()
 # still keeping garbage out of the records/aggregate windows.
 _FUTURE_SKEW_MS = 15 * 60 * 1000
 _PAST_HORIZON_MS = 400 * 24 * 3600 * 1000
+
+# Seasonal clear-sky UV ceiling for the primary outdoor Atlas only.
+# Historical readings were corrected separately in the persistent DB; this
+# applies the same latitude/day curve to every future live observation.
+_UV_SEASONAL_MAC = "5D:5D:01:00:02:AD"
+_UV_FALLBACK_LATITUDE = 40.6239
+
+
+def _seasonal_uv_ceiling(day, latitude_deg: float) -> float:
+    n = day.timetuple().tm_yday
+    g = 2 * math.pi / 365.2422 * (n - 1)
+    dec = (
+        0.006918 - 0.399912 * math.cos(g)
+        + 0.070257 * math.sin(g)
+        - 0.006758 * math.cos(2*g)
+        + 0.000907 * math.sin(2*g)
+        - 0.002697 * math.cos(3*g)
+        + 0.00148 * math.sin(3*g)
+    )
+    lat = math.radians(latitude_deg)
+    mu = math.sin(lat) * math.sin(dec) + math.cos(lat) * math.cos(dec)
+    return 0.0 if mu <= 0 else 12.5 * (mu ** 2.42)
+
+
+def _cap_seasonal_uv(mac: str, flat: dict[str, Any]) -> None:
+    """Cap UV for the primary outdoor Atlas; leave every other device alone."""
+    uv = flat.get("uv")
+    if mac != _UV_SEASONAL_MAC or uv is None:
+        return
+    if (isinstance(uv, bool) or not isinstance(uv, (int, float))
+            or not math.isfinite(uv)):
+        return
+    try:
+        tz = ZoneInfo(settings.timezone)
+    except Exception:
+        tz = ZoneInfo("America/New_York")
+    local_day = datetime.fromtimestamp(flat["dateutc"] / 1000, tz).date()
+    latitude = settings.forecast_lat
+    if latitude is None:
+        latitude = _UV_FALLBACK_LATITUDE
+    ceiling = _seasonal_uv_ceiling(local_day, latitude)
+    if uv > ceiling:
+        flat["uv"] = ceiling
+        log.warning("seasonal UV cap applied for %s: %.2f -> %.2f",
+                    mac, uv, ceiling)
 
 
 def _finite(v: Any) -> Any:
@@ -132,6 +179,14 @@ _PASSTHROUGH_FAMILY = frozenset(
     + [f"batt{i}" for i in range(1, 9)]
     + ["batt_25", "batt_co2", "batt_lightning", "battin", "battout"])
 _STORED_FIELDS = frozenset(db._FIELD_MAP.values())
+
+# Every independently reported air/soil temperature channel gets the same
+# per-device jump protection. Derived fields are nulled with their source.
+_TEMPERATURE_FIELDS = (
+    "tempf", "tempinf",
+    *(f"temp{i}f" for i in range(1, 5)),
+    *(f"soiltemp{i}f" for i in range(1, 9)),
+)
 
 
 def _flatten(normalized: dict[str, Any]) -> dict[str, Any] | None:
@@ -459,6 +514,11 @@ _PLAUSIBLE_BANDS: dict[str, tuple[float, float]] = {
     "lightning_last_3hr":    (0.0, 60000.0),
     "lightning_distance_mi": (0.0, 100.0),
 }
+
+# Give auxiliary air and soil probes the same broad physical envelope.
+# tempf and tempinf keep their existing station-specific bands above.
+for _temperature_field in _TEMPERATURE_FIELDS:
+    _PLAUSIBLE_BANDS.setdefault(_temperature_field, (-90.0, 140.0))
 
 
 # The anemometer's speed channels. They come from ONE sensor, so a band
@@ -1310,6 +1370,10 @@ async def _do_ingest(payload_obj: Any) -> dict[str, Any]:
         # first computed it (CodeRabbit, PR #40).
         flat["_feels_derived"] = True
 
+    # Apply the seasonal cap before generic plausibility and the UV/solar
+    # consistency check. It is deliberately limited to the primary Atlas.
+    _cap_seasonal_uv(mac, flat)
+
     # Physical plausibility bands next (records QC): decode garbage — values
     # beyond world-record extremes — is nulled field-by-field before it can
     # reach records, rollups, alerts or the relative guards below (whose
@@ -1454,40 +1518,54 @@ async def _do_ingest(payload_obj: Any) -> dict[str, Any]:
             else:
                 _note_rain_fallback(daily_key, raw_dateutc)
 
-    # Temperature-jump guard (1.5, records QC — see ingest_max_temp_jump_f):
-    # a reading impossibly far from the device's last stored temperature is a
-    # decode glitch or a colliding transmitter. Same rebaseline contract as
-    # the rain guards: a persistent new level (swapped sensor) is accepted on
-    # the second consecutive sighting.
+    # Temperature-jump guard: apply independently to every air/soil
+    # temperature channel, not just outdoor tempf. A field-level rejection
+    # preserves the rest of the observation. A persistent level shift is
+    # accepted only after a distinct confirming sample (90s minimum gap).
     max_jump = settings.ingest_max_temp_jump_f
-    if flat.get("tempf") is not None and max_jump > 0:
-        temp_key = mac + "|tempf"
-        prev = await db.last_metric_value(mac, "tempf")
-        if prev is not None and flat["dateutc"] <= prev[1]:
-            # Same out-of-order rule as the daily-rain guard above.
-            prev = None
-        if prev is not None:
+    if max_jump > 0:
+        for temp_field in _TEMPERATURE_FIELDS:
+            value = flat.get(temp_field)
+            if (value is None or isinstance(value, bool)
+                    or not isinstance(value, (int, float))):
+                continue
+            temp_key = mac + "|" + temp_field
+            prev = await db.last_metric_value(mac, temp_field)
+            if prev is not None and flat["dateutc"] <= prev[1]:
+                # Out-of-order packets must not be judged against a newer
+                # stored baseline.
+                prev = None
+            if prev is None:
+                continue
+
             last_val, last_ts = prev
-            delta = abs(flat["tempf"] - last_val)
+            delta = abs(value - last_val)
             elapsed_h = max((flat["dateutc"] - last_ts) / 3_600_000.0,
                             1.0 / 3600.0)
             if delta > max_jump + 60.0 * elapsed_h:
-                if _confirms_temp_level(temp_key, flat["tempf"], raw_dateutc):
+                if _confirms_temp_level(temp_key, value, raw_dateutc):
                     log.warning(
-                        "temperature level shift ACCEPTED for %s: "
-                        "%.1f→%.1f °F (confirmed by consecutive readings)",
-                        mac, last_val, flat["tempf"])
+                        "temperature level shift ACCEPTED for %s/%s: "
+                        "%.1f→%.1f °F (confirmed by distinct readings)",
+                        mac, temp_field, last_val, value)
                     _rain_reject.pop(temp_key, None)
                 else:
-                    _record_rain_rejection(temp_key, flat["tempf"], raw_dateutc,
+                    _record_rain_rejection(temp_key, value, raw_dateutc,
                                            same_tol=5.0)
                     log.warning(
-                        "temperature glitch dropped for %s: %.1f→%.1f °F over "
-                        "%.3f h (will accept if the next reading confirms)",
-                        mac, last_val, flat["tempf"], elapsed_h)
-                    # feels-like and dew point derive from the same decode.
-                    for k in ("tempf", "feelsLike", "dewPoint"):
-                        flat[k] = None
+                        "temperature glitch dropped for %s/%s: %.1f→%.1f °F "
+                        "over %.3f h (awaiting confirmation)",
+                        mac, temp_field, last_val, value, elapsed_h)
+                    flat[temp_field] = None
+                    # Derived metrics are invalid when their source temp is
+                    # rejected; unrelated temperatures/weather survive.
+                    dependent = {
+                        "tempf": ("feelsLike", "dewPoint"),
+                        "tempinf": ("dewPointin",),
+                    }.get(temp_field, ())
+                    for field in dependent:
+                        flat[field] = None
+                    db.note_rejections(mac, [f"{temp_field}={value:g}"])
             else:
                 _rain_reject.pop(temp_key, None)
 
