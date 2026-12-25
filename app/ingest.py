@@ -133,6 +133,15 @@ _PASSTHROUGH_FAMILY = frozenset(
     + ["batt_25", "batt_co2", "batt_lightning", "battin", "battout"])
 _STORED_FIELDS = frozenset(db._FIELD_MAP.values())
 
+# Every independently reported air/soil temperature channel gets the same
+# per-device jump protection. The derived fields below are nulled alongside
+# the source temperature they depend on.
+_TEMPERATURE_FIELDS = (
+    "tempf", "tempinf",
+    *(f"temp{i}f" for i in range(1, 5)),
+    *(f"soiltemp{i}f" for i in range(1, 9)),
+)
+
 
 def _flatten(normalized: dict[str, Any]) -> dict[str, Any] | None:
     """Map a normalized observation → the flat-field shape db.insert_observations
@@ -456,6 +465,12 @@ _PLAUSIBLE_BANDS: dict[str, tuple[float, float]] = {
     "lightning_last_3hr":    (0.0, 60000.0),
     "lightning_distance_mi": (0.0, 100.0),
 }
+
+# The generic bands above are intentionally world-extreme. Add the same
+# broad physical envelope to every auxiliary temperature probe; the more
+# sensitive per-device jump guard below catches sudden in-range decode spikes.
+for _temperature_field in _TEMPERATURE_FIELDS:
+    _PLAUSIBLE_BANDS.setdefault(_temperature_field, (-90.0, 140.0))
 
 
 # The anemometer's speed channels. They come from ONE sensor, so a band
@@ -1424,39 +1439,53 @@ async def _do_ingest(payload_obj: Any) -> dict[str, Any]:
                 _note_rain_fallback(daily_key, raw_dateutc)
 
     # Temperature-jump guard (1.5, records QC — see ingest_max_temp_jump_f):
-    # a reading impossibly far from the device's last stored temperature is a
-    # decode glitch or a colliding transmitter. Same rebaseline contract as
-    # the rain guards: a persistent new level (swapped sensor) is accepted on
-    # the second consecutive sighting.
+    # apply independently to EVERY temperature channel, not just outdoor
+    # tempf. A field-level rejection preserves the rest of the observation.
+    # A persistent level shift (e.g. a replaced sensor) is accepted only
+    # after a distinct confirming sample at least 90s later.
     max_jump = settings.ingest_max_temp_jump_f
-    if flat.get("tempf") is not None and max_jump > 0:
-        temp_key = mac + "|tempf"
-        prev = await db.last_metric_value(mac, "tempf")
-        if prev is not None and flat["dateutc"] <= prev[1]:
-            # Same out-of-order rule as the daily-rain guard above.
-            prev = None
-        if prev is not None:
+    if max_jump > 0:
+        for temp_field in _TEMPERATURE_FIELDS:
+            value = flat.get(temp_field)
+            if (value is None or isinstance(value, bool)
+                    or not isinstance(value, (int, float))):
+                continue
+            temp_key = mac + "|" + temp_field
+            prev = await db.last_metric_value(mac, temp_field)
+            if prev is not None and flat["dateutc"] <= prev[1]:
+                # Same out-of-order rule as the daily-rain guard above.
+                prev = None
+            if prev is None:
+                continue
+
             last_val, last_ts = prev
-            delta = abs(flat["tempf"] - last_val)
+            delta = abs(value - last_val)
             elapsed_h = max((flat["dateutc"] - last_ts) / 3_600_000.0,
                             1.0 / 3600.0)
             if delta > max_jump + 60.0 * elapsed_h:
-                if _confirms_temp_level(temp_key, flat["tempf"], raw_dateutc):
+                if _confirms_temp_level(temp_key, value, raw_dateutc):
                     log.warning(
-                        "temperature level shift ACCEPTED for %s: "
-                        "%.1f→%.1f °F (confirmed by consecutive readings)",
-                        mac, last_val, flat["tempf"])
+                        "temperature level shift ACCEPTED for %s/%s: "
+                        "%.1f→%.1f °F (confirmed by distinct readings)",
+                        mac, temp_field, last_val, value)
                     _rain_reject.pop(temp_key, None)
                 else:
-                    _record_rain_rejection(temp_key, flat["tempf"], raw_dateutc,
+                    _record_rain_rejection(temp_key, value, raw_dateutc,
                                            same_tol=5.0)
                     log.warning(
-                        "temperature glitch dropped for %s: %.1f→%.1f °F over "
-                        "%.3f h (will accept if the next reading confirms)",
-                        mac, last_val, flat["tempf"], elapsed_h)
-                    # feels-like and dew point derive from the same decode.
-                    for k in ("tempf", "feelsLike", "dewPoint"):
-                        flat[k] = None
+                        "temperature glitch dropped for %s/%s: %.1f→%.1f °F "
+                        "over %.3f h (awaiting confirmation)",
+                        mac, temp_field, last_val, value, elapsed_h)
+                    flat[temp_field] = None
+                    # Derived metrics are invalid when their source temp is
+                    # rejected; unrelated temperatures and weather survive.
+                    dependent = {
+                        "tempf": ("feelsLike", "dewPoint"),
+                        "tempinf": ("dewPointin",),
+                    }.get(temp_field, ())
+                    for field in dependent:
+                        flat[field] = None
+                    db.note_rejections(mac, [f"{temp_field}={value:g}"])
             else:
                 _rain_reject.pop(temp_key, None)
 
