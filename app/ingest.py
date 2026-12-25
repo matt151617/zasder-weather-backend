@@ -34,12 +34,13 @@ import asyncio
 import json as _json
 import logging
 import math
-import re
 import secrets as _secrets
 import time
 import weakref
 from collections import deque
+from datetime import datetime
 from typing import Annotated, Any
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Header, HTTPException, Request
 
@@ -48,6 +49,7 @@ from . import day_rain as _day_rain
 from . import device_probation
 from . import source_status
 from . import wu_upload
+from .macs import format_mac
 from .config import settings, tokens_match
 
 log = logging.getLogger("ingest")
@@ -59,6 +61,51 @@ router = APIRouter()
 # still keeping garbage out of the records/aggregate windows.
 _FUTURE_SKEW_MS = 15 * 60 * 1000
 _PAST_HORIZON_MS = 400 * 24 * 3600 * 1000
+
+# Seasonal clear-sky UV ceiling for the primary outdoor Atlas only.
+# Historical readings were corrected separately in the persistent DB; this
+# applies the same latitude/day curve to every future live observation.
+_UV_SEASONAL_MAC = "5D:5D:01:00:02:AD"
+_UV_FALLBACK_LATITUDE = 40.6239
+
+
+def _seasonal_uv_ceiling(day, latitude_deg: float) -> float:
+    n = day.timetuple().tm_yday
+    g = 2 * math.pi / 365.2422 * (n - 1)
+    dec = (
+        0.006918 - 0.399912 * math.cos(g)
+        + 0.070257 * math.sin(g)
+        - 0.006758 * math.cos(2*g)
+        + 0.000907 * math.sin(2*g)
+        - 0.002697 * math.cos(3*g)
+        + 0.00148 * math.sin(3*g)
+    )
+    lat = math.radians(latitude_deg)
+    mu = math.sin(lat) * math.sin(dec) + math.cos(lat) * math.cos(dec)
+    return 0.0 if mu <= 0 else 12.5 * (mu ** 2.42)
+
+
+def _cap_seasonal_uv(mac: str, flat: dict[str, Any]) -> None:
+    """Cap UV for the primary outdoor Atlas; leave every other device alone."""
+    uv = flat.get("uv")
+    if mac != _UV_SEASONAL_MAC or uv is None:
+        return
+    if (isinstance(uv, bool) or not isinstance(uv, (int, float))
+            or not math.isfinite(uv)):
+        return
+    try:
+        tz = ZoneInfo(settings.timezone)
+    except Exception:
+        tz = ZoneInfo("America/New_York")
+    local_day = datetime.fromtimestamp(flat["dateutc"] / 1000, tz).date()
+    latitude = settings.forecast_lat
+    if latitude is None:
+        latitude = _UV_FALLBACK_LATITUDE
+    ceiling = _seasonal_uv_ceiling(local_day, latitude)
+    if uv > ceiling:
+        flat["uv"] = ceiling
+        log.warning("seasonal UV cap applied for %s: %.2f -> %.2f",
+                    mac, uv, ceiling)
 
 
 def _finite(v: Any) -> Any:
@@ -132,6 +179,14 @@ _PASSTHROUGH_FAMILY = frozenset(
     + [f"batt{i}" for i in range(1, 9)]
     + ["batt_25", "batt_co2", "batt_lightning", "battin", "battout"])
 _STORED_FIELDS = frozenset(db._FIELD_MAP.values())
+
+# Every independently reported air/soil temperature channel gets the same
+# per-device jump protection. Derived fields are nulled with their source.
+_TEMPERATURE_FIELDS = (
+    "tempf", "tempinf",
+    *(f"temp{i}f" for i in range(1, 5)),
+    *(f"soiltemp{i}f" for i in range(1, 9)),
+)
 
 
 def _flatten(normalized: dict[str, Any]) -> dict[str, Any] | None:
@@ -337,9 +392,12 @@ def _flatten(normalized: dict[str, Any]) -> dict[str, Any] | None:
     # (R11). Name-based now: a key that IS a stored field may pass only if
     # it belongs to the channel/battery family these blocks own; unknown
     # names still ride data_json as before.
+    # A slot the row holds as None is still open to its own family:
+    # `battin` is always present (None without device.battery_hub), and
+    # `k not in flat` kept the relay's batteries.battin out for good.
     for block in (batteries, extra):
         for k, v in block.items():
-            if (v is not None and k not in flat and isinstance(k, str)
+            if (v is not None and flat.get(k) is None and isinstance(k, str)
                     and len(k) <= 24 and k.replace("_", "").isalnum()
                     and (k in _PASSTHROUGH_FAMILY
                          or k not in _STORED_FIELDS)):
@@ -456,6 +514,11 @@ _PLAUSIBLE_BANDS: dict[str, tuple[float, float]] = {
     "lightning_last_3hr":    (0.0, 60000.0),
     "lightning_distance_mi": (0.0, 100.0),
 }
+
+# Give auxiliary air and soil probes the same broad physical envelope.
+# tempf and tempinf keep their existing station-specific bands above.
+for _temperature_field in _TEMPERATURE_FIELDS:
+    _PLAUSIBLE_BANDS.setdefault(_temperature_field, (-90.0, 140.0))
 
 
 # The anemometer's speed channels. They come from ONE sensor, so a band
@@ -750,19 +813,6 @@ def _confirms_temp_level(key: str, value_f: float, ts_ms: float,
     return abs(value_f - rej_val) <= tolerance_f
 
 
-def _format_mac(raw: str) -> str:
-    """Normalize a hub identifier to AA:BB:CC:DD:EE:FF if it looks like a
-    12-hex MAC — compact OR already-colonized in any letter case (storage
-    keys are the uppercase colonized form, so `aa:bb:...` must not slip
-    through as a distinct device key). Pass through anything else
-    unchanged."""
-    if raw and re.fullmatch(r"[0-9A-Fa-f]{12}", raw):
-        return ":".join(raw[i:i+2].upper() for i in range(0, 12, 2))
-    if raw and re.fullmatch(r"[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}", raw):
-        return raw.upper()
-    return raw or ""
-
-
 def _dev_block(normalized: dict[str, Any]) -> dict[str, Any]:
     """The `device` block, or {} when a source sent something that isn't an
     object. Every caller here does .get() on it, so a bare string or list used
@@ -900,10 +950,10 @@ def _sea_level_pressure(abs_inhg: float, elevation_ft: float) -> float | None:
 def _pressure_absolute_macs() -> set[str]:
     """PRESSURE_ABSOLUTE_MACS (csv) → normalized colonized MACs. Parsed per
     call like main.py's PUBLIC_DASHBOARD_MACS handling — a non-MAC entry
-    passes through _format_mac unchanged and simply never matches a
+    passes through format_mac unchanged and simply never matches a
     normalized device key."""
     raw = settings.pressure_absolute_macs or ""
-    return {_format_mac(p.strip()) for p in raw.split(",") if p.strip()}
+    return {format_mac(p.strip()) for p in raw.split(",") if p.strip()}
 
 
 def _is_gust_glitch(gust: float | None, speed: float | None,
@@ -922,6 +972,47 @@ def _is_gust_glitch(gust: float | None, speed: float | None,
     if speed is None or speed <= 0:
         return False
     return gust > speed * max_factor
+
+
+def _uv_glitch_reason(uv: float | None, solar: float | None, *,
+                      high_uv: float, high_max_solar: float,
+                      dark_uv: float, dark_max_solar: float) -> str | None:
+    """Why this UV reading cannot be true beside this solar radiation, or
+    None. "low-sun": a high UV index under almost no sun. "dark": any real
+    UV in the dark. Pure. Never judges a reading missing either value: a
+    station without a solar sensor keeps its UV untouched. A threshold of
+    0 or less turns its case off."""
+    if isinstance(uv, bool) or isinstance(solar, bool):
+        return None
+    if not isinstance(uv, (int, float)) or not isinstance(solar, (int, float)):
+        return None
+    if high_uv > 0 and uv >= high_uv and solar < high_max_solar:
+        return "low-sun"
+    if dark_uv > 0 and uv >= dark_uv and solar < dark_max_solar:
+        return "dark"
+    return None
+
+
+# mac -> (monotonic time asked, answer). "Has this station's solar sensor
+# seen daylight lately?" is asked only when a UV reading is about to be
+# dropped, but a station with a dead solar sensor asks on every daytime
+# reading, so the answer is kept for ten minutes.
+_SOLAR_ALIVE: dict[str, tuple[float, bool]] = {}
+_SOLAR_ALIVE_TTL_S = 600.0
+_SOLAR_ALIVE_MAX = 512
+
+
+async def _solar_sensor_alive(mac: str, now_ms: int) -> bool:
+    hit = _SOLAR_ALIVE.get(mac)
+    if hit is not None and time.monotonic() - hit[0] < _SOLAR_ALIVE_TTL_S:
+        return hit[1]
+    since = now_ms - int(settings.ingest_uv_daylight_hours * 3_600_000)
+    alive = await db.solar_seen_since(mac, since, now_ms,
+                                      settings.ingest_uv_daylight_wm2)
+    if len(_SOLAR_ALIVE) >= _SOLAR_ALIVE_MAX and mac not in _SOLAR_ALIVE:
+        _SOLAR_ALIVE.clear()
+    _SOLAR_ALIVE[mac] = (time.monotonic(), alive)
+    return alive
 
 
 def _require_ingest_token(token: str, client_host: str | None = None) -> str:
@@ -1229,7 +1320,7 @@ async def _do_ingest(payload_obj: Any) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail="payload must be a JSON object")
     dev = _dev_block(payload_obj)
     raw_id = dev.get("id") or ""
-    mac = _format_mac(str(raw_id))
+    mac = format_mac(str(raw_id))
     if not mac:
         raise HTTPException(status_code=400, detail="device.id required")
     if "|" in mac:
@@ -1278,6 +1369,10 @@ async def _do_ingest(payload_obj: Any) -> dict[str, Any]:
         # whose input the bands then null is never stored, whoever
         # first computed it (CodeRabbit, PR #40).
         flat["_feels_derived"] = True
+
+    # Apply the seasonal cap before generic plausibility and the UV/solar
+    # consistency check. It is deliberately limited to the primary Atlas.
+    _cap_seasonal_uv(mac, flat)
 
     # Physical plausibility bands next (records QC): decode garbage — values
     # beyond world-record extremes — is nulled field-by-field before it can
@@ -1423,40 +1518,54 @@ async def _do_ingest(payload_obj: Any) -> dict[str, Any]:
             else:
                 _note_rain_fallback(daily_key, raw_dateutc)
 
-    # Temperature-jump guard (1.5, records QC — see ingest_max_temp_jump_f):
-    # a reading impossibly far from the device's last stored temperature is a
-    # decode glitch or a colliding transmitter. Same rebaseline contract as
-    # the rain guards: a persistent new level (swapped sensor) is accepted on
-    # the second consecutive sighting.
+    # Temperature-jump guard: apply independently to every air/soil
+    # temperature channel, not just outdoor tempf. A field-level rejection
+    # preserves the rest of the observation. A persistent level shift is
+    # accepted only after a distinct confirming sample (90s minimum gap).
     max_jump = settings.ingest_max_temp_jump_f
-    if flat.get("tempf") is not None and max_jump > 0:
-        temp_key = mac + "|tempf"
-        prev = await db.last_metric_value(mac, "tempf")
-        if prev is not None and flat["dateutc"] <= prev[1]:
-            # Same out-of-order rule as the daily-rain guard above.
-            prev = None
-        if prev is not None:
+    if max_jump > 0:
+        for temp_field in _TEMPERATURE_FIELDS:
+            value = flat.get(temp_field)
+            if (value is None or isinstance(value, bool)
+                    or not isinstance(value, (int, float))):
+                continue
+            temp_key = mac + "|" + temp_field
+            prev = await db.last_metric_value(mac, temp_field)
+            if prev is not None and flat["dateutc"] <= prev[1]:
+                # Out-of-order packets must not be judged against a newer
+                # stored baseline.
+                prev = None
+            if prev is None:
+                continue
+
             last_val, last_ts = prev
-            delta = abs(flat["tempf"] - last_val)
+            delta = abs(value - last_val)
             elapsed_h = max((flat["dateutc"] - last_ts) / 3_600_000.0,
                             1.0 / 3600.0)
             if delta > max_jump + 60.0 * elapsed_h:
-                if _confirms_temp_level(temp_key, flat["tempf"], raw_dateutc):
+                if _confirms_temp_level(temp_key, value, raw_dateutc):
                     log.warning(
-                        "temperature level shift ACCEPTED for %s: "
-                        "%.1f→%.1f °F (confirmed by consecutive readings)",
-                        mac, last_val, flat["tempf"])
+                        "temperature level shift ACCEPTED for %s/%s: "
+                        "%.1f→%.1f °F (confirmed by distinct readings)",
+                        mac, temp_field, last_val, value)
                     _rain_reject.pop(temp_key, None)
                 else:
-                    _record_rain_rejection(temp_key, flat["tempf"], raw_dateutc,
+                    _record_rain_rejection(temp_key, value, raw_dateutc,
                                            same_tol=5.0)
                     log.warning(
-                        "temperature glitch dropped for %s: %.1f→%.1f °F over "
-                        "%.3f h (will accept if the next reading confirms)",
-                        mac, last_val, flat["tempf"], elapsed_h)
-                    # feels-like and dew point derive from the same decode.
-                    for k in ("tempf", "feelsLike", "dewPoint"):
-                        flat[k] = None
+                        "temperature glitch dropped for %s/%s: %.1f→%.1f °F "
+                        "over %.3f h (awaiting confirmation)",
+                        mac, temp_field, last_val, value, elapsed_h)
+                    flat[temp_field] = None
+                    # Derived metrics are invalid when their source temp is
+                    # rejected; unrelated temperatures/weather survive.
+                    dependent = {
+                        "tempf": ("feelsLike", "dewPoint"),
+                        "tempinf": ("dewPointin",),
+                    }.get(temp_field, ())
+                    for field in dependent:
+                        flat[field] = None
+                    db.note_rejections(mac, [f"{temp_field}={value:g}"])
             else:
                 _rain_reject.pop(temp_key, None)
 
@@ -1468,6 +1577,24 @@ async def _do_ingest(payload_obj: Any) -> dict[str, Any]:
         log.warning("gust glitch dropped for %s: %.1f mph gust vs %.1f mph "
                     "sustained", mac, flat["windgustmph"], flat.get("windspeedmph") or 0.0)
         flat["windgustmph"] = None
+
+    # UV without sun (see settings.ingest_uv_*; matt151617, mirror PR #11).
+    # After the bands, so a solar value they refused judges nothing. A
+    # station whose solar sensor has stored no daylight for two days is
+    # let off: its dark reading proves nothing about the sun.
+    if settings.ingest_uv_solar_guard:
+        uv_why = _uv_glitch_reason(
+            flat.get("uv"), flat.get("solarradiation"),
+            high_uv=settings.ingest_uv_high,
+            high_max_solar=settings.ingest_uv_high_max_solar,
+            dark_uv=settings.ingest_uv_dark,
+            dark_max_solar=settings.ingest_uv_dark_max_solar)
+        if uv_why is not None and await _solar_sensor_alive(mac, flat["dateutc"]):
+            log.warning("uv glitch dropped for %s: UV %.1f with %.0f W/m² "
+                        "solar (%s)", mac, flat["uv"],
+                        flat["solarradiation"], uv_why)
+            db.note_rejections(mac, [f"uv={flat['uv']:g}({uv_why})"])
+            flat["uv"] = None
 
     # (Elevation-based sea-level correction moved ABOVE the plausibility
     # bands — see the top of this function.)
@@ -1805,3 +1932,19 @@ async def ingest_ecowitt(
             status_code=400,
             detail="not an Ecowitt upload (PASSKEY and dateutc required)")
     return await _do_ingest(normalized)
+
+
+def _reset_for_tests() -> None:
+    """Tests: forget this module's process-global state (tests/conftest.py
+    calls every imported module's `_reset_for_tests`; tests/test_state_sweep.py
+    proves each one names every cache, lock, job table and counter)."""
+    global _WRITE_BEHIND_BYTES, _WRITE_BEHIND_DROP_LOG_TS
+    _rain_reject.clear()
+    _rain_tombstone.clear()
+    _SOLAR_ALIVE.clear()
+    _THROTTLE_LOCKS.clear()
+    _WRITE_BEHIND.clear()
+    _WRITE_BEHIND_SIZE.clear()
+    _WRITE_BEHIND_FAILURES.clear()
+    _WRITE_BEHIND_BYTES = 0
+    _WRITE_BEHIND_DROP_LOG_TS = 0.0

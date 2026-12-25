@@ -98,3 +98,18 @@ def test_merge_fills_only_missing_outdoor_pressure_and_preserves_json(client):
     assert json.loads(existing["data_json"])["baromrelin"] == pytest.approx(30.4)
     assert indoor_row["baromrelin"] is None
     assert "baromrelin" not in json.loads(indoor_row["data_json"])
+
+
+def test_pressure_sync_day_bounds_use_station_local_timezone():
+    from app import wu_pressure_sync
+    day = dt.date(2026, 11, 29)
+    start_ms, end_ms = wu_pressure_sync._day_bounds_ms(day)
+    start = dt.datetime.fromtimestamp(start_ms / 1000, dt.timezone.utc)
+    end = dt.datetime.fromtimestamp(end_ms / 1000, dt.timezone.utc)
+    assert start.isoformat() == "2026-11-29T05:00:00+00:00"
+    assert end.isoformat() == "2026-11-30T05:00:00+00:00"
+
+
+
+def test_pressure_sync_uses_current_wu_station():
+    assert wu_pressure_sync.WU_STATION_ID == "KNJSOMER119"

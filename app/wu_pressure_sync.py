@@ -23,7 +23,7 @@ from .config import settings
 log = logging.getLogger("zasder.wu_pressure")
 
 WU_BASE = "https://api.weather.com/v2/pws/history/all"
-WU_STATION_ID = "KNJSOMER85"
+WU_STATION_ID = "KNJSOMER119"
 OUTDOOR_MAC = "5D:5D:01:00:02:AD"
 SYNC_INTERVAL_S = 300
 PREVIOUS_DAY_INTERVAL_S = 3600
@@ -35,11 +35,9 @@ _run_lock: asyncio.Lock | None = None
 
 
 def _timezone() -> ZoneInfo:
-    try:
-        return ZoneInfo(settings.timezone)
-    except Exception:
-        log.warning("invalid TIMEZONE setting for WU pressure sync; using UTC")
-        return ZoneInfo("UTC")
+    # The WU station is in Somerville, NJ. Keep this sync on station-local
+    # dates even if the rest of the app is configured to UTC.
+    return ZoneInfo("America/New_York")
 
 
 def _day_bounds_ms(day: date) -> tuple[int, int]:
@@ -279,3 +277,11 @@ async def stop() -> None:
         pass
     finally:
         _task = None
+
+
+
+def _reset_for_tests() -> None:
+    """Forget task and lock state between isolated test event loops."""
+    global _task, _run_lock
+    _task = None
+    _run_lock = None
