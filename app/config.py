@@ -237,15 +237,13 @@ class Settings(BaseSettings):
     # Set false to store readings exactly as posted.
     ingest_plausibility_bands: bool = True
 
-    # Temperature-jump guard, same family as the rain-glitch guard: a tempf
-    # reading further than this from the device's last stored value (plus a
-    # generous 60 °F per elapsed hour) is a decode glitch or a colliding
-    # sensor, not weather — the largest real swings on record (frontal
-    # passages, monsoon outflow) are ~50 °F over hours, and a station that
-    # was offline accrues allowance for the gap. Rejected readings null
-    # tempf/feelsLike/dewPoint for that row only; a persistent new level
-    # (sensor swap) is accepted on the second consecutive sighting, exactly
-    # like the rain guard's level-shift rebaseline. Set 0 to disable.
+    # Temperature-jump guard, same family as the rain-glitch guard: every
+    # air and soil temperature channel (outdoor, indoor, auxiliary and soil)
+    # is compared with that device/field's last good value, plus a generous
+    # 60 °F per elapsed hour. A sudden decode spike is nulled only for that
+    # field; dependent feels-like/dew-point values are nulled with it.
+    # A persistent new level (e.g. sensor replacement) is accepted after a
+    # distinct confirming reading at least 90 seconds later. Set 0 to disable.
     ingest_max_temp_jump_f: float = 40.0
 
     # Wind-gust glitch guard. Some anemometers / the WeatherLink Live feed
