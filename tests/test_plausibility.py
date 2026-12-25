@@ -469,6 +469,14 @@ def test_a_derived_indoor_dew_point_outside_the_band_is_not_stored(client):
     def current():
         return client.get(f"/api/devices/{MAC}/current", headers=H).json()
 
+    # Establish a valid stored baseline first. Without one, a first-ever
+    # 150°F sample has no historical jump to compare against; the separate
+    # dew-point band still prevents its derived value from being stored.
+    body = {"device": {"id": "AABBCCDD0B20"}, "timestamp_utc": _ts(3),
+            "source": "t", "outdoor": {"tempf": 90.0},
+            "indoor": {"tempf": 72.0, "humidity": 56}}
+    assert client.post("/ingest/custom", headers=IH,
+                       json=body).status_code == 200
     body = {"device": {"id": "AABBCCDD0B20"}, "timestamp_utc": _ts(2),
             "source": "t", "outdoor": {"tempf": 90.0},
             "indoor": {"tempf": 150.0, "humidity": 100}}
