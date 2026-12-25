@@ -277,3 +277,11 @@ async def stop() -> None:
         pass
     finally:
         _task = None
+
+
+
+def _reset_for_tests() -> None:
+    """Forget task and lock state between isolated test event loops."""
+    global _task, _run_lock
+    _task = None
+    _run_lock = None
