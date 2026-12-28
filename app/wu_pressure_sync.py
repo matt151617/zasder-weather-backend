@@ -1,9 +1,10 @@
 """Pressure-only Weather Underground sync for the primary AcuRite station.
 
 Unlike wu_import, this module never inserts observations or imports any
-non-pressure field. It fills baromrelin only where the existing outdoor
-observation is NULL, mirrors that value into data_json, and refreshes the
-pressure columns in the affected daily rollup.
+non-pressure field. Historical enrichment fills only NULL pressure values;
+the separate current-observation path refreshes pressure only on outdoor
+rows close to the WU timestamp. Both mirror values into data_json and refresh
+the pressure columns in affected daily rollups.
 """
 from __future__ import annotations
 
