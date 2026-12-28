@@ -113,3 +113,128 @@ def test_pressure_sync_day_bounds_use_station_local_timezone():
 
 def test_pressure_sync_uses_current_wu_station():
     assert wu_pressure_sync.WU_STATION_ID == "KNJSOMER119"
+
+
+def test_current_pressure_parser_uses_instantaneous_pressure_only():
+    observed = dt.datetime(2026, 12, 28, 12, 41, 52,
+                           tzinfo=dt.timezone.utc)
+    samples = wu_pressure_sync._current_pressure_samples([
+        {
+            "obsTimeUtc": observed.isoformat().replace("+00:00", "Z"),
+            "imperial": {"pressure": 29.71,
+                         "pressureMax": 30.1, "pressureMin": 29.2},
+        },
+        {
+            "obsTimeUtc": observed.isoformat().replace("+00:00", "Z"),
+            "imperial": {"pressure": None},
+        },
+        {
+            "obsTimeUtc": "not-a-timestamp",
+            "imperial": {"pressure": 29.8},
+        },
+    ])
+    assert samples == [(int(observed.timestamp() * 1000), 29.71)]
+
+
+def test_merge_current_refreshes_only_nearby_outdoor_pressure(client):
+    from app import db
+
+    observed = dt.datetime(2026, 11, 27, 12, 0,
+                           tzinfo=dt.timezone.utc)
+    base = int(observed.timestamp() * 1000)
+    outdoor = wu_pressure_sync.OUTDOOR_MAC
+    indoor = "5D:5D:0A:45:2E:2E"
+
+    async def seed():
+        async with db.connect() as conn:
+            rows = []
+            for offset, pressure in (
+                (-30_000, 29.62),
+                (-10_000, None),
+                (0, 29.62),
+                (10_000, None),
+                (30_000, 29.62),
+                (31_000, 29.62),
+            ):
+                rows.append((
+                    outdoor, base + offset,
+                    json.dumps({"tempf": 51.0, **(
+                        {"baromrelin": pressure} if pressure is not None else {}
+                    )}),
+                    51.0, pressure,
+                ))
+            rows.append((
+                indoor, base, json.dumps({"tempf": 68.0}), 68.0, None
+            ))
+            await conn.executemany(
+                "INSERT INTO observations "
+                "(mac, dateutc_ms, data_json, tempf, baromrelin) "
+                "VALUES (?, ?, ?, ?, ?)", rows)
+            await conn.commit()
+
+    asyncio.run(seed())
+    current = [{
+        "obsTimeUtc": observed.isoformat().replace("+00:00", "Z"),
+        "imperial": {"pressure": 29.74},
+    }]
+    changed = asyncio.run(wu_pressure_sync._merge_current(
+        current, now_ms=base + 5_000
+    ))
+    assert changed == 1
+
+    async def readback():
+        async with db.connect() as conn:
+            rows = await (await conn.execute(
+                "SELECT mac, dateutc_ms, data_json, baromrelin "
+                "FROM observations ORDER BY mac, dateutc_ms"
+            )).fetchall()
+            return [dict(row) for row in rows]
+
+    got = asyncio.run(readback())
+    by_key = {(row["mac"], row["dateutc_ms"]): row for row in got}
+    # Only the closest timestamp (exact match) is refreshed.
+    matched = by_key[(outdoor, base)]
+    assert matched["baromrelin"] == pytest.approx(29.74)
+    assert json.loads(matched["data_json"])["baromrelin"] == pytest.approx(29.74)
+
+    # Neighboring outdoor records retain their original values, including NULL.
+    for offset, expected in (
+        (-30_000, 29.62), (-10_000, None),
+        (10_000, None), (30_000, 29.62), (31_000, 29.62),
+    ):
+        row = by_key[(outdoor, base + offset)]
+        if expected is None:
+            assert row["baromrelin"] is None
+            assert "baromrelin" not in json.loads(row["data_json"])
+        else:
+            assert row["baromrelin"] == pytest.approx(expected)
+            assert json.loads(row["data_json"])["baromrelin"] == pytest.approx(expected)
+
+    indoor_row = by_key[(indoor, base)]
+    assert indoor_row["baromrelin"] is None
+    assert "baromrelin" not in json.loads(indoor_row["data_json"])
+
+
+def test_merge_current_rejects_stale_wu_observation(client):
+    from app import db
+
+    observed = dt.datetime(2026, 11, 27, 12, 0,
+                           tzinfo=dt.timezone.utc)
+    base = int(observed.timestamp() * 1000)
+    current = [{
+        "obsTimeUtc": observed.isoformat().replace("+00:00", "Z"),
+        "imperial": {"pressure": 29.74},
+    }]
+    changed = asyncio.run(wu_pressure_sync._merge_current(
+        current, now_ms=base + (wu_pressure_sync.CURRENT_MAX_AGE_S + 1) * 1000
+    ))
+    assert changed == 0
+
+    async def count_rows():
+        async with db.connect() as conn:
+            row = await (await conn.execute(
+                "SELECT COUNT(*) FROM observations"
+            )).fetchone()
+            return row[0]
+
+    assert asyncio.run(count_rows()) == 0

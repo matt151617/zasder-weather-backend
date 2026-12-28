@@ -1,9 +1,10 @@
 """Pressure-only Weather Underground sync for the primary AcuRite station.
 
 Unlike wu_import, this module never inserts observations or imports any
-non-pressure field. It fills baromrelin only where the existing outdoor
-observation is NULL, mirrors that value into data_json, and refreshes the
-pressure columns in the affected daily rollup.
+non-pressure field. Historical enrichment fills only NULL pressure values;
+the separate current-observation path refreshes pressure only on outdoor
+rows close to the WU timestamp. Both mirror values into data_json and refresh
+the pressure columns in affected daily rollups.
 """
 from __future__ import annotations
 
@@ -12,7 +13,7 @@ import bisect
 import logging
 import math
 import time
-from datetime import date, datetime, time as dt_time, timedelta
+from datetime import date, datetime, time as dt_time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -23,6 +24,9 @@ from .config import settings
 log = logging.getLogger("zasder.wu_pressure")
 
 WU_BASE = "https://api.weather.com/v2/pws/history/all"
+WU_CURRENT_BASE = "https://api.weather.com/v2/pws/observations/current"
+CURRENT_MATCH_WINDOW_S = 30
+CURRENT_MAX_AGE_S = 600
 WU_STATION_ID = "KNJSOMER119"
 OUTDOOR_MAC = "5D:5D:01:00:02:AD"
 SYNC_INTERVAL_S = 300
@@ -134,6 +138,185 @@ async def _fetch_day(client: httpx.AsyncClient, day: date,
     return rows if isinstance(rows, list) else []
 
 
+def _current_pressure_samples(observations: list[dict]) -> list[tuple[int, float]]:
+    """Parse instantaneous WU current observations as (UTC ms, inHg)."""
+    samples = []
+    for item in observations:
+        if not isinstance(item, dict):
+            continue
+        raw_time = item.get("obsTimeUtc")
+        imperial = item.get("imperial")
+        if not isinstance(raw_time, str) or not isinstance(imperial, dict):
+            continue
+        try:
+            observed = datetime.fromisoformat(raw_time.replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if observed.tzinfo is None:
+            continue
+        epoch_ms = int(observed.astimezone(timezone.utc).timestamp() * 1000)
+        raw_pressure = imperial.get("pressure")
+        if (isinstance(raw_pressure, bool)
+                or not isinstance(raw_pressure, (int, float))):
+            continue
+        pressure = float(raw_pressure)
+        if math.isfinite(pressure) and 20.0 <= pressure <= 35.0:
+            samples.append((epoch_ms, pressure))
+    samples.sort(key=lambda pair: pair[0])
+    return samples
+
+
+async def _fetch_current(client: httpx.AsyncClient,
+                         api_key: str) -> list[dict]:
+    """Fetch WU's instantaneous observation endpoint (not history/all)."""
+    params = {
+        "stationId": WU_STATION_ID,
+        "format": "json",
+        "units": "e",
+        "numericPrecision": "decimal",
+        "apiKey": api_key,
+    }
+    try:
+        response = await client.get(WU_CURRENT_BASE, params=params)
+    except httpx.TransportError:
+        await asyncio.sleep(RETRY_TRANSPORT_SLEEP_S)
+        try:
+            response = await client.get(WU_CURRENT_BASE, params=params)
+        except httpx.TransportError as exc:
+            raise RuntimeError(
+                f"WU current-observation transport error ({type(exc).__name__})"
+            ) from None
+    if response.status_code == 429:
+        await asyncio.sleep(RETRY_429_SLEEP_S)
+        response = await client.get(WU_CURRENT_BASE, params=params)
+    if response.status_code in (204, 404):
+        return []
+    if response.status_code == 401:
+        raise PermissionError("Weather Underground rejected WU_API_KEY (401)")
+    response.raise_for_status()
+    if not response.content:
+        return []
+    body = response.json()
+    rows = body.get("observations") if isinstance(body, dict) else None
+    return rows if isinstance(rows, list) else []
+
+
+async def _merge_current(observations: list[dict],
+                         now_ms: int | None = None) -> int:
+    """Refresh only outdoor rows close to a fresh WU current-observation time.
+
+    Unlike historical enrichment, current pressure is allowed to replace an
+    existing value, but only inside the narrow timestamp window. No rows are
+    inserted and no other station or weather field is changed.
+    """
+    samples = _current_pressure_samples(observations)
+    if not samples:
+        return 0
+    now_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    window_ms = CURRENT_MATCH_WINDOW_S * 1000
+    max_age_ms = CURRENT_MAX_AGE_S * 1000
+    changed = 0
+    affected_days: set[date] = set()
+
+    async with db.connect() as conn:
+        updates = []
+        for observed_ms, pressure in samples:
+            # Reject stale responses and timestamps implausibly in the future.
+            age_ms = now_ms - observed_ms
+            if age_ms > max_age_ms or age_ms < -60_000:
+                continue
+            rows = await (await conn.execute(
+                "SELECT dateutc_ms, baromrelin FROM observations "
+                "WHERE mac = ? AND dateutc_ms BETWEEN ? AND ? "
+                "ORDER BY dateutc_ms",
+                (OUTDOOR_MAC, observed_ms - window_ms,
+                 observed_ms + window_ms),
+            )).fetchall()
+            if not rows:
+                continue
+            # One WU sample represents one observation: update only the
+            # closest Atlas row, never paint the same value across neighbors.
+            row = min(
+                rows,
+                key=lambda item: (
+                    abs(int(item["dateutc_ms"]) - observed_ms),
+                    int(item["dateutc_ms"]),
+                ),
+            )
+            old_pressure = row["baromrelin"]
+            try:
+                unchanged = (old_pressure is not None
+                             and abs(float(old_pressure) - pressure) < 0.0005)
+            except (TypeError, ValueError):
+                unchanged = False
+            if unchanged:
+                continue
+            timestamp_ms = int(row["dateutc_ms"])
+            updates.append((pressure, pressure, OUTDOOR_MAC, timestamp_ms))
+            affected_days.add(
+                datetime.fromtimestamp(
+                    timestamp_ms / 1000, tz=timezone.utc
+                ).astimezone(_timezone()).date()
+            )
+
+        if not updates:
+            return 0
+
+        await conn.execute("BEGIN IMMEDIATE")
+        try:
+            for values in updates:
+                cursor = await conn.execute(
+                    "UPDATE observations "
+                    "SET baromrelin = ?, "
+                    "data_json = json_set(data_json, '$.baromrelin', ?) "
+                    "WHERE mac = ? AND dateutc_ms = ?",
+                    values,
+                )
+                changed += max(0, cursor.rowcount)
+
+            if changed and settings.insights:
+                for day in affected_days:
+                    start_ms, end_ms = _day_bounds_ms(day)
+                    aggregate = await (await conn.execute(
+                        "SELECT MIN(baromrelin), MAX(baromrelin), "
+                        "SUM(baromrelin), COUNT(baromrelin) "
+                        "FROM observations WHERE mac = ? "
+                        "AND dateutc_ms >= ? AND dateutc_ms < ?",
+                        (OUTDOOR_MAC, start_ms, end_ms),
+                    )).fetchone()
+                    await conn.execute(
+                        "UPDATE daily_rollups SET "
+                        "baromrelin_min = ?, baromrelin_max = ?, "
+                        "baromrelin_sum = ?, baromrelin_n = ? "
+                        "WHERE mac = ? AND day = ?",
+                        (aggregate[0], aggregate[1], aggregate[2],
+                         aggregate[3], OUTDOOR_MAC, day.isoformat()),
+                    )
+            await conn.commit()
+        except BaseException:
+            await conn.rollback()
+            raise
+
+    if changed:
+        db.invalidate_caches(OUTDOOR_MAC)
+        log.info("WU current pressure sync: refreshed %d outdoor row(s)",
+                 changed)
+    return changed
+
+
+async def sync_current(client: httpx.AsyncClient | None = None) -> int:
+    """Fetch and apply the latest instantaneous WU pressure observation."""
+    api_key = settings.wu_api_key
+    if not api_key:
+        return 0
+    if client is not None:
+        observations = await _fetch_current(client, api_key)
+        return await _merge_current(observations)
+    async with httpx.AsyncClient(timeout=30) as owned_client:
+        observations = await _fetch_current(owned_client, api_key)
+    return await _merge_current(observations)
+
+
 async def _merge_day(day: date, observations: list[dict]) -> int:
     """Fill missing outdoor pressure only; returns the number of rows changed."""
     samples = _pressure_samples(observations)
@@ -240,6 +423,7 @@ async def _run_forever() -> None:
                     total += await sync_day(today - timedelta(days=1))
                     previous_day_checked = today
                     previous_day_check_s = now_s
+                await sync_current()
                 if total:
                     log.info("WU pressure sync pass complete: %d row(s) filled", total)
         except asyncio.CancelledError:
