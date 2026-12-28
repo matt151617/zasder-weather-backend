@@ -180,7 +180,7 @@ def test_merge_current_refreshes_all_nearby_outdoor_pressure_rows(client):
     changed = asyncio.run(wu_pressure_sync._merge_current(
         current, now_ms=base + 5_000
     ))
-    assert changed == 1
+    assert changed == 5
 
     async def readback():
         async with db.connect() as conn:
