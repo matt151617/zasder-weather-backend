@@ -232,22 +232,32 @@ async def _merge_current(observations: list[dict],
                 (OUTDOOR_MAC, observed_ms - window_ms,
                  observed_ms + window_ms),
             )).fetchall()
-            for row in rows:
-                old_pressure = row["baromrelin"]
-                try:
-                    unchanged = (old_pressure is not None
-                                 and abs(float(old_pressure) - pressure) < 0.0005)
-                except (TypeError, ValueError):
-                    unchanged = False
-                if unchanged:
-                    continue
-                timestamp_ms = int(row["dateutc_ms"])
-                updates.append((pressure, pressure, OUTDOOR_MAC, timestamp_ms))
-                affected_days.add(
-                    datetime.fromtimestamp(
-                        timestamp_ms / 1000, tz=timezone.utc
-                    ).astimezone(_timezone()).date()
-                )
+            if not rows:
+                continue
+            # One WU sample represents one observation: update only the
+            # closest Atlas row, never paint the same value across neighbors.
+            row = min(
+                rows,
+                key=lambda item: (
+                    abs(int(item["dateutc_ms"]) - observed_ms),
+                    int(item["dateutc_ms"]),
+                ),
+            )
+            old_pressure = row["baromrelin"]
+            try:
+                unchanged = (old_pressure is not None
+                             and abs(float(old_pressure) - pressure) < 0.0005)
+            except (TypeError, ValueError):
+                unchanged = False
+            if unchanged:
+                continue
+            timestamp_ms = int(row["dateutc_ms"])
+            updates.append((pressure, pressure, OUTDOOR_MAC, timestamp_ms))
+            affected_days.add(
+                datetime.fromtimestamp(
+                    timestamp_ms / 1000, tz=timezone.utc
+                ).astimezone(_timezone()).date()
+            )
 
         if not updates:
             return 0
