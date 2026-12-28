@@ -112,7 +112,7 @@ def test_pressure_sync_day_bounds_use_station_local_timezone():
 
 
 def test_pressure_sync_uses_current_wu_station():
-    assert wu_pressure_sync.WU_STATION_ID == "KNJSOMER119"
+    assert wu_pressure_sync.WU_STATION_ID == "KNJSOMER85"
 
 
 def test_current_pressure_parser_uses_instantaneous_pressure_only():
@@ -136,7 +136,7 @@ def test_current_pressure_parser_uses_instantaneous_pressure_only():
     assert samples == [(int(observed.timestamp() * 1000), 29.71)]
 
 
-def test_merge_current_refreshes_only_nearby_outdoor_pressure(client):
+def test_merge_current_refreshes_all_nearby_outdoor_pressure_rows(client):
     from app import db
 
     observed = dt.datetime(2026, 11, 27, 12, 0,
@@ -180,7 +180,7 @@ def test_merge_current_refreshes_only_nearby_outdoor_pressure(client):
     changed = asyncio.run(wu_pressure_sync._merge_current(
         current, now_ms=base + 5_000
     ))
-    assert changed == 1
+    assert changed == 5
 
     async def readback():
         async with db.connect() as conn:
@@ -192,23 +192,16 @@ def test_merge_current_refreshes_only_nearby_outdoor_pressure(client):
 
     got = asyncio.run(readback())
     by_key = {(row["mac"], row["dateutc_ms"]): row for row in got}
-    # Only the closest timestamp (exact match) is refreshed.
-    matched = by_key[(outdoor, base)]
-    assert matched["baromrelin"] == pytest.approx(29.74)
-    assert json.loads(matched["data_json"])["baromrelin"] == pytest.approx(29.74)
-
-    # Neighboring outdoor records retain their original values, including NULL.
-    for offset, expected in (
-        (-30_000, 29.62), (-10_000, None),
-        (10_000, None), (30_000, 29.62), (31_000, 29.62),
-    ):
+    # Every outdoor row inside the inclusive 30-second window is refreshed,
+    # including existing values and NULLs. The 31-second row is untouched.
+    for offset in (-30_000, -10_000, 0, 10_000, 30_000):
         row = by_key[(outdoor, base + offset)]
-        if expected is None:
-            assert row["baromrelin"] is None
-            assert "baromrelin" not in json.loads(row["data_json"])
-        else:
-            assert row["baromrelin"] == pytest.approx(expected)
-            assert json.loads(row["data_json"])["baromrelin"] == pytest.approx(expected)
+        assert row["baromrelin"] == pytest.approx(29.74)
+        assert json.loads(row["data_json"])["baromrelin"] == pytest.approx(29.74)
+
+    outside = by_key[(outdoor, base + 31_000)]
+    assert outside["baromrelin"] == pytest.approx(29.62)
+    assert json.loads(outside["data_json"])["baromrelin"] == pytest.approx(29.62)
 
     indoor_row = by_key[(indoor, base)]
     assert indoor_row["baromrelin"] is None

@@ -27,7 +27,7 @@ WU_BASE = "https://api.weather.com/v2/pws/history/all"
 WU_CURRENT_BASE = "https://api.weather.com/v2/pws/observations/current"
 CURRENT_MATCH_WINDOW_S = 30
 CURRENT_MAX_AGE_S = 600
-WU_STATION_ID = "KNJSOMER119"
+WU_STATION_ID = "KNJSOMER85"
 OUTDOOR_MAC = "5D:5D:01:00:02:AD"
 SYNC_INTERVAL_S = 300
 PREVIOUS_DAY_INTERVAL_S = 3600
@@ -234,30 +234,27 @@ async def _merge_current(observations: list[dict],
             )).fetchall()
             if not rows:
                 continue
-            # One WU sample represents one observation: update only the
-            # closest Atlas row, never paint the same value across neighbors.
-            row = min(
-                rows,
-                key=lambda item: (
-                    abs(int(item["dateutc_ms"]) - observed_ms),
-                    int(item["dateutc_ms"]),
-                ),
-            )
-            old_pressure = row["baromrelin"]
-            try:
-                unchanged = (old_pressure is not None
-                             and abs(float(old_pressure) - pressure) < 0.0005)
-            except (TypeError, ValueError):
-                unchanged = False
-            if unchanged:
-                continue
-            timestamp_ms = int(row["dateutc_ms"])
-            updates.append((pressure, pressure, OUTDOOR_MAC, timestamp_ms))
-            affected_days.add(
-                datetime.fromtimestamp(
-                    timestamp_ms / 1000, tz=timezone.utc
-                ).astimezone(_timezone()).date()
-            )
+            # Atlas records arrive roughly every 10 seconds, while WU's
+            # current endpoint reports one instantaneous sample. Apply that
+            # sample to every outdoor record within the bounded 30-second
+            # match window so the chart does not contain isolated pressure
+            # spikes surrounded by stale or NULL values.
+            for row in rows:
+                old_pressure = row["baromrelin"]
+                try:
+                    unchanged = (old_pressure is not None
+                                 and abs(float(old_pressure) - pressure) < 0.0005)
+                except (TypeError, ValueError):
+                    unchanged = False
+                if unchanged:
+                    continue
+                timestamp_ms = int(row["dateutc_ms"])
+                updates.append((pressure, pressure, OUTDOOR_MAC, timestamp_ms))
+                affected_days.add(
+                    datetime.fromtimestamp(
+                        timestamp_ms / 1000, tz=timezone.utc
+                    ).astimezone(_timezone()).date()
+                )
 
         if not updates:
             return 0
